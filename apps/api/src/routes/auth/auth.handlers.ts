@@ -1,9 +1,9 @@
-import { eq } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
 import type { AppRouteHandler } from "@/lib/types";
 
 import db from "@/db";
+import { ensureUserInDefaultChannel } from "@/db/bootstrap";
 import { users } from "@/db/schema";
 import { hashPassword, signToken, verifyPassword } from "@/lib/auth";
 
@@ -19,6 +19,13 @@ function toPublicUser(row: typeof users.$inferSelect) {
   };
 }
 
+function isUniqueConstraintError(err: unknown): boolean {
+  if (!(err instanceof Error))
+    return false;
+  const message = `${err.message} ${String((err as { cause?: unknown }).cause ?? "")}`;
+  return message.includes("UNIQUE constraint failed") || message.includes("SQLITE_CONSTRAINT");
+}
+
 export const register: AppRouteHandler<RegisterRoute> = async (c) => {
   const { name, email, password } = c.req.valid("json");
   const normalizedEmail = email.trim().toLowerCase();
@@ -32,10 +39,21 @@ export const register: AppRouteHandler<RegisterRoute> = async (c) => {
     return c.json({ message: "Email already in use" }, HttpStatusCodes.CONFLICT);
   }
 
-  const [inserted] = await db
-    .insert(users)
-    .values({ name: name.trim(), email: normalizedEmail, passwordHash: hashPassword(password) })
-    .returning();
+  let inserted: typeof users.$inferSelect;
+  try {
+    [inserted] = await db
+      .insert(users)
+      .values({ name: name.trim(), email: normalizedEmail, passwordHash: hashPassword(password) })
+      .returning();
+  }
+  catch (err) {
+    if (isUniqueConstraintError(err)) {
+      return c.json({ message: "Email already in use" }, HttpStatusCodes.CONFLICT);
+    }
+    throw err;
+  }
+
+  await ensureUserInDefaultChannel(inserted.id);
 
   const token = await signToken({ id: inserted.id, email: inserted.email, name: inserted.name });
   return c.json({ user: toPublicUser(inserted), token }, HttpStatusCodes.OK);
@@ -71,7 +89,6 @@ export const me: AppRouteHandler<MeRoute> = async (c) => {
   if (!found) {
     return c.json({ message: "Unauthorized" }, HttpStatusCodes.UNAUTHORIZED);
   }
-  // touch updatedAt? no — read-only
-  void eq;
+  c.header("Cache-Control", "no-store");
   return c.json(toPublicUser(found), HttpStatusCodes.OK);
 };

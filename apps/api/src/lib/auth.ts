@@ -40,15 +40,38 @@ export type JwtPayload = {
   iat?: number;
 };
 
+const DEFAULT_JWT_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+export function parseExpiresInSeconds(value: string): number {
+  const trimmed = value.trim();
+  const match = /^(\d+)([smhd])?$/i.exec(trimmed);
+  if (!match)
+    return DEFAULT_JWT_TTL_SECONDS;
+
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0)
+    return DEFAULT_JWT_TTL_SECONDS;
+
+  const unit = match[2]?.toLowerCase() ?? "s";
+  const multipliers: Record<string, number> = {
+    s: 1,
+    m: 60,
+    h: 60 * 60,
+    d: 24 * 60 * 60,
+  };
+
+  return amount * (multipliers[unit] ?? 1);
+}
+
 export async function signToken(user: { id: number; email: string; name: string }): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
-  // JWT_EXPIRES_IN is like "7d" — keep simple: 7 days
+  const ttl = parseExpiresInSeconds(env.JWT_EXPIRES_IN);
   const payload: JwtPayload = {
     sub: user.id,
     email: user.email,
     name: user.name,
     iat: now,
-    exp: now + 7 * 24 * 60 * 60,
+    exp: now + ttl,
   };
   return sign(payload, env.JWT_SECRET, "HS256");
 }

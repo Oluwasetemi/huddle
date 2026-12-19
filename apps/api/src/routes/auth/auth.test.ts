@@ -1,7 +1,8 @@
-import { execSync } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { initializeDatabase } from "@/db/bootstrap";
 import env from "@/env";
+import { parseExpiresInSeconds } from "@/lib/auth";
 import { createTestApp } from "@/lib/create-app";
 
 import router from "./auth.index";
@@ -12,23 +13,9 @@ if (env.NODE_ENV !== "test") {
 
 const app = createTestApp(router);
 
-function pushSchemaTolerant() {
-  // Parallel vitest workers share test.db — concurrent pushes can fail.
-  // Retry, then continue; queries will surface a real problem.
-  for (let attempt = 0; attempt < 5; attempt++) {
-    try {
-      execSync("pnpm drizzle-kit push", { stdio: "ignore" });
-      return;
-    }
-    catch {
-      execSync("sleep 1", { stdio: "ignore" });
-    }
-  }
-}
-
 describe("auth routes (through entry point)", () => {
-  beforeAll(() => {
-    pushSchemaTolerant();
+  beforeAll(async () => {
+    await initializeDatabase();
   });
 
   afterAll(() => {});
@@ -36,13 +23,42 @@ describe("auth routes (through entry point)", () => {
   const user = { name: "Ada", email: "ada@huddle.test", password: "password123" };
   let token = "";
 
-  it("rejects invalid registration", async () => {
+  it("parses JWT_EXPIRES_IN strings cleanly", () => {
+    expect(parseExpiresInSeconds("7d")).toBe(7 * 24 * 60 * 60);
+    expect(parseExpiresInSeconds("24h")).toBe(24 * 60 * 60);
+    expect(parseExpiresInSeconds("30m")).toBe(30 * 60);
+    expect(parseExpiresInSeconds("90s")).toBe(90);
+    expect(parseExpiresInSeconds("120")).toBe(120);
+    expect(parseExpiresInSeconds("invalid")).toBe(7 * 24 * 60 * 60);
+  });
+
+  it("rejects invalid registration with standardized message + error.issues", async () => {
     const res = await app.request("/auth/register", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ email: "not-an-email" }),
     });
     expect(res.status).toBe(422);
+    const json = await res.json() as {
+      success: boolean;
+      message: string;
+      error: { issues: unknown[] };
+    };
+    expect(json.success).toBe(false);
+    expect(typeof json.message).toBe("string");
+    expect(json.message.length).toBeGreaterThan(0);
+    expect(json.error.issues.length).toBeGreaterThan(0);
+  });
+
+  it("rejects whitespace-only name on registration", async () => {
+    const res = await app.request("/auth/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "   ", email: "blank@huddle.test", password: "password123" }),
+    });
+    expect(res.status).toBe(422);
+    const json = await res.json() as { message: string };
+    expect(json.message).toContain("name");
   });
 
   it("registers a user + returns token without passwordHash", async () => {
@@ -66,6 +82,8 @@ describe("auth routes (through entry point)", () => {
       body: JSON.stringify(user),
     });
     expect(res.status).toBe(409);
+    const json = await res.json() as { message: string };
+    expect(json.message).toBe("Email already in use");
   });
 
   it("rejects bad password", async () => {
@@ -75,9 +93,11 @@ describe("auth routes (through entry point)", () => {
       body: JSON.stringify({ email: user.email, password: "wrong-password" }),
     });
     expect(res.status).toBe(401);
+    const json = await res.json() as { message: string };
+    expect(json.message).toBe("Invalid email or password");
   });
 
-  it("logs in + /auth/me works with token", async () => {
+  it("logs in + /auth/me works with token and no-store cache header", async () => {
     const login = await app.request("/auth/login", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -91,6 +111,7 @@ describe("auth routes (through entry point)", () => {
       headers: { authorization: `Bearer ${token}` },
     });
     expect(me.status).toBe(200);
+    expect(me.headers.get("cache-control")).toBe("no-store");
     const meJson = await me.json() as { email: string };
     expect(meJson.email).toBe(user.email);
   });

@@ -1,12 +1,10 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
-import db from "@/db";
-import { channels } from "@/db/schema";
+import { initializeDatabase } from "@/db/bootstrap";
 import env from "@/env";
 import { createTestApp } from "@/lib/create-app";
 import { messagesChannelName } from "@/routes/websockets/messages.channel";
 import { wsManager } from "@/routes/websockets/websocket.manager";
-import { pushSchemaTolerant } from "@/test-utils";
 
 import authRouter from "../auth/auth.index";
 import router from "./channels.index";
@@ -17,6 +15,20 @@ if (env.NODE_ENV !== "test") {
 
 const authApp = createTestApp(authRouter);
 const app = createTestApp(router);
+
+type ChannelItem = {
+  id: number;
+  name: string;
+  description: string | null;
+  isMember: boolean;
+  memberCount: number;
+};
+
+type MessageItem = {
+  id: number;
+  text: string;
+  author: { id: number; name: string; email: string };
+};
 
 async function register(email: string, name: string): Promise<string> {
   const res = await authApp.request("/auth/register", {
@@ -40,14 +52,11 @@ async function register(email: string, name: string): Promise<string> {
 describe("channels + messaging (through entry point)", () => {
   let tokenA = "";
   let tokenB = "";
-  let channelId = 1;
+  let generalId = 1;
+  let randomId = 2;
 
   beforeAll(async () => {
-    pushSchemaTolerant();
-    const existing = await db.query.channels.findMany();
-    if (existing.length === 0) {
-      await db.insert(channels).values([{ name: "general", description: "Team chat" }]);
-    }
+    await initializeDatabase();
     tokenA = await register("a@huddle.test", "User A");
     tokenB = await register("b@huddle.test", "User B");
   });
@@ -57,57 +66,168 @@ describe("channels + messaging (through entry point)", () => {
     expect(res.status).toBe(401);
   });
 
-  it("lists channels with auth", async () => {
+  it("lists pre-seeded channels with isMember and memberCount", async () => {
     const res = await app.request("/channels", {
       headers: { authorization: `Bearer ${tokenA}` },
     });
     expect(res.status).toBe(200);
-    const json = await res.json() as { id: number; name: string }[];
-    expect(json.length).toBeGreaterThan(0);
-    channelId = json[0].id;
+    const json = await res.json() as ChannelItem[];
+    expect(json.map(c => c.name)).toEqual(
+      expect.arrayContaining(["general", "random", "announcements"]),
+    );
+
+    const general = json.find(c => c.name === "general")!;
+    const random = json.find(c => c.name === "random")!;
+    expect(general.isMember).toBe(true);
+    expect(general.memberCount).toBeGreaterThanOrEqual(2);
+    expect(random.isMember).toBe(false);
+
+    generalId = general.id;
+    randomId = random.id;
   });
 
-  it("rejects empty messages", async () => {
-    const res = await app.request(`/channels/${channelId}/messages`, {
+  it("returns single channel metadata via GET /channels/:id", async () => {
+    const res = await app.request(`/channels/${randomId}`, {
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(res.status).toBe(200);
+    const channel = await res.json() as ChannelItem;
+    expect(channel.name).toBe("random");
+    expect(channel.isMember).toBe(false);
+
+    const missing = await app.request("/channels/99999", {
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(missing.status).toBe(404);
+  });
+
+  it("returns 403 when reading or posting to an unjoined channel", async () => {
+    const readRes = await app.request(`/channels/${randomId}/messages`, {
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(readRes.status).toBe(403);
+    const readBody = await readRes.json() as { message: string };
+    expect(readBody.message.toLowerCase()).toContain("join");
+
+    const postRes = await app.request(`/channels/${randomId}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "authorization": `Bearer ${tokenA}` },
+      body: JSON.stringify({ text: "Should fail before joining" }),
+    });
+    expect(postRes.status).toBe(403);
+  });
+
+  it("joins a channel idempotently via POST /channels/:id/join", async () => {
+    const firstJoin = await app.request(`/channels/${randomId}/join`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(firstJoin.status).toBe(200);
+    const firstBody = await firstJoin.json() as ChannelItem;
+    expect(firstBody.isMember).toBe(true);
+    expect(firstBody.memberCount).toBe(1);
+
+    // Calling /join again must succeed idempotently without incrementing memberCount
+    const secondJoin = await app.request(`/channels/${randomId}/join`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(secondJoin.status).toBe(200);
+    const secondBody = await secondJoin.json() as ChannelItem;
+    expect(secondBody.isMember).toBe(true);
+    expect(secondBody.memberCount).toBe(1);
+
+    const missingJoin = await app.request("/channels/99999/join", {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(missingJoin.status).toBe(404);
+  });
+
+  it("rejects empty messages with standardized message", async () => {
+    const res = await app.request(`/channels/${generalId}/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", "authorization": `Bearer ${tokenA}` },
       body: JSON.stringify({ text: "   " }),
     });
     expect(res.status).toBe(422);
+    const json = await res.json() as { message: string };
+    expect(typeof json.message).toBe("string");
+    expect(json.message.length).toBeGreaterThan(0);
   });
 
-  it("user A sends → User B reads (sprint success flow)", async () => {
-    const post = await app.request(`/channels/${channelId}/messages`, {
+  it("user A sends → User B reads & polls incrementally via ?after= (sprint success flow)", async () => {
+    const post1 = await app.request(`/channels/${generalId}/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", "authorization": `Bearer ${tokenA}` },
       body: JSON.stringify({ text: "Hello from A" }),
     });
-    expect(post.status).toBe(200);
-    const created = await post.json() as { id: number; text: string };
-    expect(created.text).toBe("Hello from A");
+    expect(post1.status).toBe(200);
+    const created1 = await post1.json() as MessageItem;
+    expect(created1.text).toBe("Hello from A");
 
-    const list = await app.request(`/channels/${channelId}/messages?limit=50`, {
+    const list = await app.request(`/channels/${generalId}/messages?limit=50`, {
       headers: { authorization: `Bearer ${tokenB}` },
     });
     expect(list.status).toBe(200);
-    const msgs = await list.json() as { id: number; text: string; author: { name: string } }[];
-    expect(msgs.some(m => m.text === "Hello from A")).toBe(true);
+    expect(list.headers.get("cache-control")).toBe("no-store");
+    const msgs = await list.json() as MessageItem[];
+    expect(msgs.some(m => m.id === created1.id && m.text === "Hello from A")).toBe(true);
+
+    // Send two more messages and verify ?after= returns only newer messages in chronological order
+    const post2 = await app.request(`/channels/${generalId}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "authorization": `Bearer ${tokenA}` },
+      body: JSON.stringify({ text: "Second message" }),
+    });
+    const created2 = await post2.json() as MessageItem;
+
+    const post3 = await app.request(`/channels/${generalId}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "authorization": `Bearer ${tokenB}` },
+      body: JSON.stringify({ text: "Third message from B" }),
+    });
+    const created3 = await post3.json() as MessageItem;
+
+    const polled = await app.request(`/channels/${generalId}/messages?after=${created1.id}`, {
+      headers: { authorization: `Bearer ${tokenB}` },
+    });
+    expect(polled.status).toBe(200);
+    const polledMsgs = await polled.json() as MessageItem[];
+    expect(polledMsgs.map(m => m.id)).toEqual([created2.id, created3.id]);
+    expect(polledMsgs.map(m => m.text)).toEqual(["Second message", "Third message from B"]);
+
+    // Caught-up poll returns empty array
+    const caughtUp = await app.request(`/channels/${generalId}/messages?after=${created3.id}`, {
+      headers: { authorization: `Bearer ${tokenB}` },
+    });
+    expect(caughtUp.status).toBe(200);
+    await expect(caughtUp.json()).resolves.toEqual([]);
+
+    // Pagination backwards via ?beforeId=
+    const older = await app.request(`/channels/${generalId}/messages?beforeId=${created2.id}`, {
+      headers: { authorization: `Bearer ${tokenB}` },
+    });
+    expect(older.status).toBe(200);
+    const olderMsgs = await older.json() as MessageItem[];
+    expect(olderMsgs.every(m => m.id < created2.id)).toBe(true);
+    expect(olderMsgs.some(m => m.id === created1.id)).toBe(true);
   });
 
   it("broadcasts new messages to the channel websocket topic", async () => {
     const broadcast = vi.spyOn(wsManager, "broadcast");
 
-    const post = await app.request(`/channels/${channelId}/messages`, {
+    const post = await app.request(`/channels/${generalId}/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", "authorization": `Bearer ${tokenA}` },
       body: JSON.stringify({ text: "Hello over websocket" }),
     });
 
     expect(post.status).toBe(200);
-    const created = await post.json() as { id: number; text: string };
-    expect(broadcast).toHaveBeenCalledWith(messagesChannelName(channelId), {
+    const created = await post.json() as MessageItem;
+    expect(broadcast).toHaveBeenCalledWith(messagesChannelName(generalId), {
       type: "message.created",
-      channelId,
+      channelId: generalId,
       message: expect.objectContaining({
         id: created.id,
         text: "Hello over websocket",
@@ -119,7 +239,7 @@ describe("channels + messaging (through entry point)", () => {
   });
 
   it("persists after re-fetch", async () => {
-    const list = await app.request(`/channels/${channelId}/messages?limit=50`, {
+    const list = await app.request(`/channels/${generalId}/messages?limit=50`, {
       headers: { authorization: `Bearer ${tokenA}` },
     });
     expect(list.status).toBe(200);

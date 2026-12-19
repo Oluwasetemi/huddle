@@ -1,0 +1,135 @@
+name: Deploy API
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/api/**"
+      - "packages/contracts/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - ".github/workflows/deploy-api.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/api/**"
+      - "packages/contracts/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - ".github/workflows/deploy-api.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-api-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Validate API & Contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint API
+        run: pnpm --filter @huddle/api lint
+
+      - name: Typecheck API
+        run: pnpm --filter @huddle/api typecheck
+
+      - name: Test API
+        run: pnpm --filter @huddle/api test
+
+      - name: Build API
+        run: pnpm --filter @huddle/api build
+
+      - name: Validate Contracts
+        run: |
+          pnpm --filter @huddle/contracts lint
+          pnpm --filter @huddle/contracts typecheck
+          pnpm --filter @huddle/contracts test
+
+      - name: Check module boundaries
+        run: pnpm lint:boundaries
+
+  deploy:
+    name: Deploy to Hetzner (PM2)
+    runs-on: ubuntu-latest
+    needs: ci
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    timeout-minutes: 10
+    steps:
+      - name: Configure SSH
+        env:
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$HETZNER_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$HETZNER_HOST" >> ~/.ssh/known_hosts
+
+      - name: Pull, build, and reload PM2 on Hetzner
+        env:
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_USER: ${{ secrets.HETZNER_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes "${HETZNER_USER}@${HETZNER_HOST}" '
+            set -euo pipefail
+            export PATH="/usr/local/bin:$PATH"
+            cd /home/setemiojo/hosts/huddle-api
+            git fetch origin main
+            git reset --hard origin/main
+            pnpm install --filter @huddle/api... --frozen-lockfile
+            pnpm --filter @huddle/api build
+            cd apps/api
+            pm2 startOrReload ecosystem.config.cjs --update-env
+            pm2 save
+          '
+
+      - name: Verify live health endpoint
+        run: |
+          node -e '
+            async function verify() {
+              for (let attempt = 1; attempt <= 10; attempt++) {
+                try {
+                  const res = await fetch("https://huddle-api.oluwasetemi.dev/health");
+                  const body = await res.json();
+                  if (res.ok && body.status === "ok" && body.database === "ok") {
+                    console.log("Health check passed:", JSON.stringify(body));
+                    return;
+                  }
+                  console.warn(`Attempt ${attempt}: status=${res.status} body=${JSON.stringify(body)}`);
+                } catch (err) {
+                  console.warn(`Attempt ${attempt}: ${err.message}`);
+                }
+                await new Promise(r => setTimeout(r, 2000));
+              }
+              throw new Error("Live health check failed after 10 attempts");
+            }
+            verify().catch(err => {
+              console.error(err);
+              process.exit(1);
+            });
+          '

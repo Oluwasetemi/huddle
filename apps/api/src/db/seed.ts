@@ -1,17 +1,9 @@
-import db from "@/db";
-import { channels } from "@/db/schema";
+import { DEFAULT_CHANNELS, initializeDatabase } from "@/db/bootstrap";
 
 async function main() {
-  const existing = await db.query.channels.findMany();
-  if (existing.length === 0) {
-    await db.insert(channels).values([
-      { name: "general", description: "Team-wide announcements and chat" },
-    ]);
-    console.log("seeded: general channel");
-  }
-  else {
-    console.log(`seed skipped: ${existing.length} channel(s) already exist`);
-  }
+  await initializeDatabase();
+  const names = DEFAULT_CHANNELS.map(channel => `#${channel.name}`).join(", ");
+  console.log(`Database ready. Ensured default channels: ${names}`);
   process.exit(0);
 }
 

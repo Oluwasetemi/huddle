@@ -16,6 +16,7 @@ export default function configureOpenAPI(app: AppOpenAPI) {
     info: {
       version: packageJSON.version,
       title: "Huddle API",
+      description: "Lightweight team messaging API for Huddle (Bearer JWT auth, pre-seeded channels, idempotent channel join, and chronological message polling).",
     },
   });
 

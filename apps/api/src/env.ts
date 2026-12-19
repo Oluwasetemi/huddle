@@ -13,23 +13,35 @@ expand(
   }),
 );
 
+const DEFAULT_CORS_ORIGINS = [
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+  "http://localhost:3000",
+  "https://*.vercel.app",
+  "https://*.netlify.app",
+].join(",");
+
 const EnvSchema = z
   .object({
     NODE_ENV: z.string().default("development"),
+    HOST: z.string().default("0.0.0.0"),
     PORT: z.coerce.number().default(4444),
-    LOG_LEVEL: z.enum([
-      "fatal",
-      "error",
-      "warn",
-      "info",
-      "debug",
-      "trace",
-      "silent",
-    ]),
+    LOG_LEVEL: z
+      .enum([
+        "fatal",
+        "error",
+        "warn",
+        "info",
+        "debug",
+        "trace",
+        "silent",
+      ])
+      .default("info"),
     DATABASE_URL: z.string().min(1).default("file:./local.db"),
     DATABASE_AUTH_TOKEN: z.string().optional(),
     JWT_SECRET: z.string().min(16).default("dev-only-secret-change-me-123456"),
     JWT_EXPIRES_IN: z.string().default("7d"),
+    CORS_ORIGIN: z.string().default(DEFAULT_CORS_ORIGINS),
   })
   .superRefine((input, ctx) => {
     if (input.NODE_ENV === "production" && input.JWT_SECRET.startsWith("dev-only")) {
