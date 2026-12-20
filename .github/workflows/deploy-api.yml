@@ -35,15 +35,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 12
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
@@ -76,60 +76,102 @@ jobs:
     name: Deploy to Hetzner (PM2)
     runs-on: ubuntu-latest
     needs: ci
+    environment: production
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     timeout-minutes: 10
     steps:
       - name: Configure SSH
         env:
-          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          HETZNER_KNOWN_HOSTS: ${{ secrets.HETZNER_KNOWN_HOSTS }}
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
           printf '%s\n' "$HETZNER_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H "$HETZNER_HOST" >> ~/.ssh/known_hosts
+          printf '%s\n' "$HETZNER_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
 
-      - name: Pull, build, and reload PM2 on Hetzner
+      - name: Deploy exact tested SHA with backup & automatic rollback
         env:
           HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
           HETZNER_USER: ${{ secrets.HETZNER_USER }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
-          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes "${HETZNER_USER}@${HETZNER_HOST}" '
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            "${HETZNER_USER}@${HETZNER_HOST}" "TARGET_SHA='$TARGET_SHA' bash -s" <<'REMOTE'
             set -euo pipefail
             export PATH="/usr/local/bin:$PATH"
-            cd /home/setemiojo/hosts/huddle-api
-            git fetch origin main
-            git reset --hard origin/main
-            pnpm install --filter @huddle/api... --frozen-lockfile
-            pnpm --filter @huddle/api build
-            cd apps/api
-            pm2 startOrReload ecosystem.config.cjs --update-env
-            pm2 save
-          '
 
-      - name: Verify live health endpoint
-        run: |
-          node -e '
-            async function verify() {
-              for (let attempt = 1; attempt <= 10; attempt++) {
-                try {
-                  const res = await fetch("https://huddle-api.oluwasetemi.dev/health");
-                  const body = await res.json();
-                  if (res.ok && body.status === "ok" && body.database === "ok") {
-                    console.log("Health check passed:", JSON.stringify(body));
-                    return;
-                  }
-                  console.warn(`Attempt ${attempt}: status=${res.status} body=${JSON.stringify(body)}`);
-                } catch (err) {
-                  console.warn(`Attempt ${attempt}: ${err.message}`);
-                }
-                await new Promise(r => setTimeout(r, 2000));
-              }
-              throw new Error("Live health check failed after 10 attempts");
+            APP_DIR="/home/setemiojo/hosts/huddle-api"
+            DB_FILE="$APP_DIR/data/huddle.db"
+            BACKUP_DIR="$APP_DIR/data/backups"
+            SHORT_SHA="${TARGET_SHA:0:7}"
+
+            cd "$APP_DIR"
+            PREV_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+
+            # 1. Back up SQLite database before touching code or process
+            if [ -f "$DB_FILE" ]; then
+              mkdir -p "$BACKUP_DIR"
+              STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+              if command -v sqlite3 >/dev/null 2>&1; then
+                sqlite3 "$DB_FILE" ".backup '$BACKUP_DIR/huddle-$STAMP.db'"
+              else
+                cp "$DB_FILE" "$BACKUP_DIR/huddle-$STAMP.db"
+              fi
+              ls -1t "$BACKUP_DIR"/huddle-*.db 2>/dev/null | tail -n +6 | xargs -r rm -f
+            fi
+
+            deploy_sha() {
+              local sha="$1"
+              local short="${sha:0:7}"
+              cd "$APP_DIR"
+              git fetch --depth=1 origin "$sha"
+              git reset --hard "$sha"
+              rm -rf apps/api/dist
+              pnpm install --filter @huddle/api... --frozen-lockfile
+              pnpm --filter @huddle/api build
+              cd "$APP_DIR/apps/api"
+              APP_COMMIT_SHA="$short" pm2 startOrReload ecosystem.config.cjs --update-env
+              pm2 save
             }
-            verify().catch(err => {
-              console.error(err);
-              process.exit(1);
-            });
-          '
+
+            verify_health() {
+              local expected_sha="$1"
+              node -e '
+                const expected = process.argv[1];
+                async function verify() {
+                  for (let attempt = 1; attempt <= 10; attempt++) {
+                    try {
+                      const res = await fetch("https://huddle-api.oluwasetemi.dev/health");
+                      const body = await res.json();
+                      if (res.ok && body.status === "ok" && body.database === "ok" && body.commit === expected) {
+                        console.log("Health check passed:", JSON.stringify(body));
+                        return;
+                      }
+                      console.warn(`Attempt ${attempt}: status=${res.status} body=${JSON.stringify(body)}`);
+                    } catch (err) {
+                      console.warn(`Attempt ${attempt}: ${err.message}`);
+                    }
+                    await new Promise(r => setTimeout(r, 2000));
+                  }
+                  throw new Error(`Health check failed for commit ${expected}`);
+                }
+                verify().catch(err => {
+                  console.error(err);
+                  process.exit(1);
+                });
+              ' "$expected_sha"
+            }
+
+            if ! (deploy_sha "$TARGET_SHA" && verify_health "$SHORT_SHA"); then
+              echo "::error::Deploy failed for $TARGET_SHA; attempting rollback..."
+              if [ -n "$PREV_SHA" ] && [ "$PREV_SHA" != "$TARGET_SHA" ]; then
+                deploy_sha "$PREV_SHA"
+                verify_health "${PREV_SHA:0:7}" || true
+                echo "Rolled back to $PREV_SHA"
+              fi
+              exit 1
+            fi
+          REMOTE

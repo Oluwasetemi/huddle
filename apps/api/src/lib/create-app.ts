@@ -1,12 +1,13 @@
 import type { Hook } from "@hono/zod-openapi";
-import type { Schema } from "hono";
+import type { Context, ErrorHandler, MiddlewareHandler, Schema } from "hono";
 
 import { OpenAPIHono } from "@hono/zod-openapi";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
+import { HTTPException } from "hono/http-exception";
 import { requestId } from "hono/request-id";
 import * as HttpStatusCodes from "stoker/http-status-codes";
-import { notFound, onError, serveEmojiFavicon } from "stoker/middlewares";
+import { notFound, serveEmojiFavicon } from "stoker/middlewares";
 
 import env from "@/env";
 import { pinoLogger } from "@/middlewares/pino-logger";
@@ -53,6 +54,86 @@ export function isOriginAllowed(origin: string, patterns: string[] = allowedOrig
 
   return false;
 }
+
+export function getClientIp(c: Context<AppBindings>): string {
+  // Only trust X-Forwarded-For in production where Caddy sits in front of 127.0.0.1.
+  // Use the rightmost entry added by our local reverse proxy if multiple exist,
+  // or x-real-ip, falling back to "local".
+  if (env.NODE_ENV === "production") {
+    const xff = c.req.header("x-forwarded-for");
+    if (xff) {
+      const hops = xff.split(",").map(s => s.trim()).filter(Boolean);
+      const clientHop = hops.at(-1);
+      if (clientHop)
+        return clientHop;
+    }
+    const realIp = c.req.header("x-real-ip")?.trim();
+    if (realIp)
+      return realIp;
+  }
+  return "local";
+}
+
+type RateLimitOptions = {
+  windowMs: number;
+  max: number;
+  keyFn: (c: Context<AppBindings>) => string;
+  message?: string;
+  skipInTest?: boolean;
+};
+
+export function createRateLimiter(options: RateLimitOptions): MiddlewareHandler<AppBindings> {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  const skipInTest = options.skipInTest ?? true;
+
+  return async (c, next) => {
+    if (skipInTest && env.NODE_ENV === "test") {
+      await next();
+      return;
+    }
+
+    const now = Date.now();
+    if (buckets.size > 5000) {
+      for (const [k, entry] of buckets) {
+        if (entry.resetAt <= now)
+          buckets.delete(k);
+      }
+    }
+
+    const key = options.keyFn(c);
+    const current = buckets.get(key);
+
+    if (!current || current.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + options.windowMs });
+      await next();
+      return;
+    }
+
+    if (current.count >= options.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((current.resetAt - now) / 1000));
+      c.header("Retry-After", String(retryAfterSec));
+      return c.json(
+        { message: options.message ?? "Too many requests, please try again later" },
+        HttpStatusCodes.TOO_MANY_REQUESTS,
+      );
+    }
+
+    current.count += 1;
+    await next();
+  };
+}
+
+const appOnError: ErrorHandler<AppBindings> = (err, c) => {
+  if (err instanceof HTTPException && err.status < 500) {
+    return c.json({ message: err.message }, err.status);
+  }
+
+  c.var.logger?.error({ err }, "Unhandled server error");
+  return c.json(
+    { message: "Internal Server Error" },
+    HttpStatusCodes.INTERNAL_SERVER_ERROR,
+  );
+};
 
 const validationHook: Hook<unknown, AppBindings, string, unknown> = (result, c) => {
   if (!result.success) {
@@ -113,7 +194,7 @@ export default function createApp() {
     );
 
   app.notFound(notFound);
-  app.onError(onError);
+  app.onError(appOnError);
   return app;
 }
 

@@ -93,6 +93,22 @@ export class WebSocketManager {
     return this.connections.has(connectionId);
   }
 
+  getConnectionCount(): number {
+    return this.connections.size;
+  }
+
+  closeAll(): void {
+    for (const [connectionId, connection] of this.connections) {
+      try {
+        connection.ws.close(1001, "Server shutting down");
+      }
+      catch {
+        // ignore already-closed sockets
+      }
+      this.removeConnection(connectionId);
+    }
+  }
+
   getStats() {
     return {
       totalConnections: this.connections.size,

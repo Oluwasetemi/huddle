@@ -19,12 +19,22 @@ const channelIdParams = z.object({
   id: z.coerce.number().int().positive(),
 });
 
+const optionalNonNegativeInt = z.preprocess(
+  val => (val === "" ? undefined : val),
+  z.coerce.number().int().nonnegative().optional(),
+);
+
+const optionalPositiveInt = z.preprocess(
+  val => (val === "" ? undefined : val),
+  z.coerce.number().int().positive().optional(),
+);
+
 const messageListQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
-  after: z.coerce.number().int().positive().optional(),
-  afterId: z.coerce.number().int().positive().optional(),
-  before: z.coerce.number().int().positive().optional(),
-  beforeId: z.coerce.number().int().positive().optional(),
+  after: optionalNonNegativeInt,
+  afterId: optionalNonNegativeInt,
+  before: optionalPositiveInt,
+  beforeId: optionalPositiveInt,
 });
 
 export const listChannels = createRoute({

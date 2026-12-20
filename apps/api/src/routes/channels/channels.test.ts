@@ -1,7 +1,11 @@
+import { eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
-import { initializeDatabase } from "@/db/bootstrap";
+import db from "@/db";
+import { backfillDefaultChannelMemberships, initializeDatabase } from "@/db/bootstrap";
+import { users } from "@/db/schema";
 import env from "@/env";
+import { hashPassword } from "@/lib/auth";
 import { createTestApp } from "@/lib/create-app";
 import { messagesChannelName } from "@/routes/websockets/messages.channel";
 import { wsManager } from "@/routes/websockets/websocket.manager";
@@ -245,5 +249,76 @@ describe("channels + messaging (through entry point)", () => {
     expect(list.status).toBe(200);
     const msgs = await list.json() as unknown[];
     expect(msgs.length).toBeGreaterThan(0);
+  });
+
+  it("supports ?after=0, empty ?after=, limit bounds, and cross-channel isolation", async () => {
+    // ?after=0 and ?after= must succeed (not 422)
+    const afterZero = await app.request(`/channels/${generalId}/messages?after=0`, {
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(afterZero.status).toBe(200);
+    const zeroMsgs = await afterZero.json() as MessageItem[];
+    expect(zeroMsgs.length).toBeGreaterThan(0);
+
+    const afterEmpty = await app.request(`/channels/${generalId}/messages?after=`, {
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(afterEmpty.status).toBe(200);
+
+    // limit=1 caps results; limit=0 and limit=101 fail with 422
+    const limitOne = await app.request(`/channels/${generalId}/messages?after=0&limit=1`, {
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(limitOne.status).toBe(200);
+    expect((await limitOne.json() as MessageItem[]).length).toBe(1);
+
+    expect((await app.request(`/channels/${generalId}/messages?limit=0`, {
+      headers: { authorization: `Bearer ${tokenA}` },
+    })).status).toBe(422);
+    expect((await app.request(`/channels/${generalId}/messages?limit=101`, {
+      headers: { authorization: `Bearer ${tokenA}` },
+    })).status).toBe(422);
+
+    // Messages in #general never leak into #random
+    const randomMsgs = await app.request(`/channels/${randomId}/messages`, {
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(randomMsgs.status).toBe(200);
+    expect((await randomMsgs.json() as MessageItem[]).length).toBe(0);
+  });
+
+  it("backfills pre-existing users into #general and rejects deleted-user tokens with 401", async () => {
+    const legacyEmail = "legacy-user@huddle.test";
+    const [legacyUser] = await db
+      .insert(users)
+      .values({ name: "Legacy", email: legacyEmail, passwordHash: await hashPassword("password123") })
+      .returning();
+
+    await backfillDefaultChannelMemberships();
+
+    const loginRes = await authApp.request("/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: legacyEmail, password: "password123" }),
+    });
+    const { token: legacyToken } = await loginRes.json() as { token: string };
+
+    const channelsRes = await app.request("/channels", {
+      headers: { authorization: `Bearer ${legacyToken}` },
+    });
+    expect(channelsRes.status).toBe(200);
+    const list = await channelsRes.json() as ChannelItem[];
+    expect(list.find(c => c.name === "general")?.isMember).toBe(true);
+
+    // Delete the user and verify subsequent channel requests return 401 (never 500)
+    await db.delete(users).where(eq(users.id, legacyUser.id));
+
+    expect((await app.request("/channels", {
+      headers: { authorization: `Bearer ${legacyToken}` },
+    })).status).toBe(401);
+    expect((await app.request(`/channels/${randomId}/join`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${legacyToken}` },
+    })).status).toBe(401);
   });
 });

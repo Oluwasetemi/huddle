@@ -1,4 +1,4 @@
-import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { createInsertSchema, createSelectSchema } from "drizzle-zod";
 // Simpler explicit zod schemas for the API seam (small interface):
 import { z } from "zod";
@@ -104,19 +104,30 @@ export const channelMembers = sqliteTable(
       .notNull()
       .$defaultFn(() => new Date()),
   },
-  table => [primaryKey({ columns: [table.channelId, table.userId] })],
+  table => [
+    primaryKey({ columns: [table.channelId, table.userId] }),
+    index("idx_channel_members_user_id").on(table.userId),
+  ],
 );
 
 // ---- Huddle: messages ----
-export const messages = sqliteTable("messages", {
-  id: integer("id", { mode: "number" }).primaryKey({ autoIncrement: true }),
-  channelId: integer("channel_id", { mode: "number" }).notNull(),
-  userId: integer("user_id", { mode: "number" }).notNull(),
-  text: text("text").notNull(),
-  createdAt: integer("created_at", { mode: "timestamp" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-});
+export const messages = sqliteTable(
+  "messages",
+  {
+    id: integer("id", { mode: "number" }).primaryKey({ autoIncrement: true }),
+    channelId: integer("channel_id", { mode: "number" })
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    userId: integer("user_id", { mode: "number" })
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    text: text("text").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  table => [index("idx_messages_channel_id").on(table.channelId, table.id)],
+);
 
 export const selectMessageSchema = createSelectSchema(messages);
 

@@ -1,3 +1,7 @@
+import type { Buffer } from "node:buffer";
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+
 import { createNodeWebSocket } from "@hono/node-ws";
 
 import { createRouter } from "@/lib/create-app";
@@ -8,7 +12,61 @@ import { createTasksChannel } from "./tasks.channel";
 import { wsManager } from "./websocket.manager";
 
 const router = createRouter();
-const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app: router });
+const { injectWebSocket: rawInjectWebSocket, upgradeWebSocket } = createNodeWebSocket({
+  app: router,
+});
+
+export function isValidUpgradeUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl || !rawUrl.startsWith("/") || rawUrl.startsWith("//"))
+    return false;
+  try {
+    const parsed = new URL(rawUrl, "http://localhost");
+    return parsed.origin === "http://localhost";
+  }
+  catch {
+    return false;
+  }
+}
+
+export function injectWebSocket(server: Parameters<typeof rawInjectWebSocket>[0]): void {
+  rawInjectWebSocket(server);
+  const upgradeListeners = server.listeners("upgrade") as Array<
+    (req: IncomingMessage, socket: Duplex, head: Buffer) => void
+  >;
+  server.removeAllListeners("upgrade");
+
+  server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    if (!isValidUpgradeUrl(req.url)) {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    for (const listener of upgradeListeners) {
+      try {
+        const result: unknown = listener.call(server, req, socket, head);
+        if (result && typeof (result as Promise<unknown>).catch === "function") {
+          (result as Promise<unknown>).catch(() => {
+            if (!socket.destroyed) {
+              socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+              socket.destroy();
+            }
+          });
+        }
+      }
+      catch {
+        if (!socket.destroyed) {
+          socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+        }
+      }
+    }
+  });
+}
+
+export function closeAllWebSockets(): void {
+  wsManager.closeAll();
+}
 
 router.get(
   "/ws/tasks",
@@ -74,5 +132,5 @@ router.get("/ws-client", (c) => {
 </html>`);
 });
 
-export { injectWebSocket, upgradeWebSocket };
+export { upgradeWebSocket };
 export default router;

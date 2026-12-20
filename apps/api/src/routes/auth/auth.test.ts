@@ -1,6 +1,10 @@
+import { eq } from "drizzle-orm";
+import { sign } from "hono/jwt";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import db from "@/db";
 import { initializeDatabase } from "@/db/bootstrap";
+import { users } from "@/db/schema";
 import env from "@/env";
 import { parseExpiresInSeconds } from "@/lib/auth";
 import { createTestApp } from "@/lib/create-app";
@@ -119,5 +123,36 @@ describe("auth routes (through entry point)", () => {
   it("rejects /auth/me without token", async () => {
     const me = await app.request("/auth/me");
     expect(me.status).toBe(401);
+  });
+
+  it("rejects tampered, expired, and deleted-user tokens with 401", async () => {
+    const tampered = await app.request("/auth/me", {
+      headers: { authorization: `Bearer ${token}tampered` },
+    });
+    expect(tampered.status).toBe(401);
+
+    const expiredToken = await sign(
+      { sub: 1, email: user.email, name: user.name, exp: Math.floor(Date.now() / 1000) - 60 },
+      env.JWT_SECRET,
+      "HS256",
+    );
+    const expired = await app.request("/auth/me", {
+      headers: { authorization: `Bearer ${expiredToken}` },
+    });
+    expect(expired.status).toBe(401);
+
+    // Deleted user's token must be rejected with 401
+    const tempRes = await app.request("/auth/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Temp", email: "temp-del@huddle.test", password: "password123" }),
+    });
+    const temp = await tempRes.json() as { user: { id: number }; token: string };
+    await db.delete(users).where(eq(users.id, temp.user.id));
+
+    const deletedMe = await app.request("/auth/me", {
+      headers: { authorization: `Bearer ${temp.token}` },
+    });
+    expect(deletedMe.status).toBe(401);
   });
 });

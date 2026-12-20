@@ -47,17 +47,17 @@ On startup, `src/index.ts` automatically ensures the SQLite/libSQL tables exist 
 
 ## Hosting the Backend
 
-### Option A: Hetzner VPS + PM2 + Caddy (Live Production Setup)
+### Option A: VPS + PM2 + Caddy
 
-Hosted at `https://huddle-api.oluwasetemi.dev` on `5.78.43.57` (`/home/setemiojo/hosts/huddle-api`, PM2 process `huddle-api` on `127.0.0.1:4455` behind Caddy).
+Run `huddle-api` behind Caddy using [ecosystem.config.cjs](./ecosystem.config.cjs) (defaults to `127.0.0.1:4455`). Automated CI/CD deploys on push to `main` via [.github/workflows/deploy-api.yml](../../.github/workflows/deploy-api.yml).
 
-A dedicated GitHub deploy key (`github.com-huddle-api`) is configured on the server. After pushing to `main`, update the live server with:
+For a manual update on your VPS:
 
 ```sh
-ssh 5.78.43.57 'cd /home/setemiojo/hosts/huddle-api && git fetch origin main && git reset --hard origin/main && pnpm install --filter @huddle/api... --frozen-lockfile && pnpm --filter @huddle/api build && cd apps/api && pm2 startOrReload ecosystem.config.cjs --update-env'
+ssh <user>@<your-vps-host> 'cd <deploy-dir> && git fetch origin main && git reset --hard origin/main && rm -rf apps/api/dist && pnpm install --filter @huddle/api... --frozen-lockfile && pnpm --filter @huddle/api build && cd apps/api && pm2 startOrReload ecosystem.config.cjs --update-env'
 ```
 
-_(Note: `apps/api/.env` and `/home/setemiojo/hosts/huddle-api/data/huddle.db` are untracked/gitignored and preserved across updates.)_
+_(Note: `apps/api/.env` and your SQLite database file live outside git tracking and are preserved across updates.)_
 
 ### Option B: Docker (Render, Railway, Fly.io, Coolify, VPS)
 

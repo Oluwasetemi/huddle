@@ -5,7 +5,7 @@ import type { AppRouteHandler } from "@/lib/types";
 import db from "@/db";
 import { ensureUserInDefaultChannel } from "@/db/bootstrap";
 import { users } from "@/db/schema";
-import { hashPassword, signToken, verifyPassword } from "@/lib/auth";
+import { DUMMY_PASSWORD_HASH, hashPassword, signToken, verifyPassword } from "@/lib/auth";
 
 import type { LoginRoute, MeRoute, RegisterRoute } from "./auth.routes";
 
@@ -39,11 +39,12 @@ export const register: AppRouteHandler<RegisterRoute> = async (c) => {
     return c.json({ message: "Email already in use" }, HttpStatusCodes.CONFLICT);
   }
 
+  const passwordHash = await hashPassword(password);
   let inserted: typeof users.$inferSelect;
   try {
     [inserted] = await db
       .insert(users)
-      .values({ name: name.trim(), email: normalizedEmail, passwordHash: hashPassword(password) })
+      .values({ name: name.trim(), email: normalizedEmail, passwordHash })
       .returning();
   }
   catch (err) {
@@ -68,7 +69,11 @@ export const login: AppRouteHandler<LoginRoute> = async (c) => {
       return ops.eq(fields.email, normalizedEmail);
     },
   });
-  if (!found || !verifyPassword(password, found.passwordHash)) {
+  const passwordValid = await verifyPassword(
+    password,
+    found ? found.passwordHash : DUMMY_PASSWORD_HASH,
+  );
+  if (!found || !passwordValid) {
     return c.json({ message: "Invalid email or password" }, HttpStatusCodes.UNAUTHORIZED);
   }
 

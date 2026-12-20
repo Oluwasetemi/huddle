@@ -16,7 +16,7 @@ COPY apps/api ./apps/api
 
 RUN pnpm --filter @huddle/api build
 RUN pnpm --filter @huddle/api deploy --prod --legacy /prod/api
-RUN cp -r apps/api/dist /prod/api/dist
+RUN rm -rf /prod/api/dist && cp -r apps/api/dist /prod/api/dist
 
 FROM node:22-slim AS runner
 

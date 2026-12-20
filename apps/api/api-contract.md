@@ -5,18 +5,18 @@
 
 ## 1. Locked Day-1 Decisions
 
-| Area                    | Decision                                                                                                                                                                                                                                                                                         |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Base URL**            | Set `VITE_API_BASE_URL` to the hosted API origin (no trailing slash, e.g. `https://huddle-api.example.com` or `http://localhost:4444`).                                                                                                                                                          |
-| **Auth Mechanism**      | **Bearer JWT** in `Authorization: Bearer <token>` header. Do **not** send cookies (`credentials` not needed). Tokens expire in `7d` by default.                                                                                                                                                  |
-| **Post-Register Flow**  | `POST /auth/register` returns `{ user, token }` (`200 OK`) — **auto-login supported immediately** (store token, hydrate user, navigate to `/channels`).                                                                                                                                          |
-| **Logout**              | Stateless JWT: clear the stored token on the client and redirect to `/`.                                                                                                                                                                                                                         |
-| **Error Shape**         | Every non-2xx JSON error (`400`, `401`, `403`, `404`, `409`, `413`, `422`, `500`) includes a top-level `{ "message": string }`. `422` validation errors also include `{ "success": false, "error": { "name": "ZodError", "issues": [...] } }`.                                                   |
-| **Pre-Seeded Channels** | Bootstraps automatically on startup: `#general`, `#random`, `#announcements`.                                                                                                                                                                                                                    |
-| **Channel Membership**  | Newly registered users are **auto-joined to `#general`**. `GET /channels` returns `isMember: boolean` and `memberCount: number`. `POST /channels/:id/join` is **idempotent** (`200 OK` whether newly joined or already a member). Reading/sending messages in an unjoined channel returns `403`. |
-| **Real-Time Transport** | **Short-polling every 3–4s** via `GET /channels/:id/messages?after=<lastMessageId>` (or full `GET /channels/:id/messages?limit=50`). _(An optional WebSocket endpoint is also available at `ws(s)://<host>/ws/channels/:id`, broadcasting `{ type: "message.created", channelId, message }`.)_   |
-| **Message Order**       | Always **chronological (oldest-first)**.                                                                                                                                                                                                                                                         |
-| **CORS**                | Allows `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:3000`, `https://*.vercel.app`, `https://*.netlify.app` by default (configurable via `CORS_ORIGIN`).                                                                                                                   |
+| Area                    | Decision                                                                                                                                                                                                                                                                                                                   |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Base URL**            | Set `VITE_API_BASE_URL` to the hosted API origin (no trailing slash, e.g. `https://huddle-api.example.com` or `http://localhost:4444`).                                                                                                                                                                                    |
+| **Auth Mechanism**      | **Bearer JWT** in `Authorization: Bearer <token>` header. Do **not** send cookies (`credentials` not needed). Tokens expire in `7d` by default.                                                                                                                                                                            |
+| **Post-Register Flow**  | `POST /auth/register` returns `{ user, token }` (`200 OK`) — **auto-login supported immediately** (store token, hydrate user, navigate to `/channels`).                                                                                                                                                                    |
+| **Logout**              | Stateless JWT: clear the stored token on the client and redirect to `/`.                                                                                                                                                                                                                                                   |
+| **Error Shape**         | Every non-2xx JSON error (`400`, `401`, `403`, `404`, `409`, `413`, `422`, `429`, `500`) includes a top-level `{ "message": string }`. `422` validation errors also include `{ "success": false, "error": { "name": "ZodError", "issues": [...] } }`. `429` rate-limit responses include a `Retry-After` header (seconds). |
+| **Pre-Seeded Channels** | Bootstraps automatically on startup: `#general`, `#random`, `#announcements`.                                                                                                                                                                                                                                              |
+| **Channel Membership**  | Newly registered users are **auto-joined to `#general`**. `GET /channels` returns `isMember: boolean` and `memberCount: number`. `POST /channels/:id/join` is **idempotent** (`200 OK` whether newly joined or already a member). Reading/sending messages in an unjoined channel returns `403`.                           |
+| **Real-Time Transport** | **Short-polling every 3–4s** via `GET /channels/:id/messages?after=<lastMessageId>` (use `0` or omit `after` when empty). If a poll returns `messages.length === limit`, re-poll immediately using the last message's `id`.                                                                                                |
+| **Message Order**       | Always **chronological (oldest-first)**.                                                                                                                                                                                                                                                                                   |
+| **CORS**                | Allows `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:3000`, `https://*.vercel.app`, `https://*.netlify.app` by default (configurable via `CORS_ORIGIN`).                                                                                                                                             |
 
 ---
 
@@ -32,6 +32,7 @@ No auth required. Use to verify the backend is up.
 {
   "status": "ok",
   "database": "ok",
+  "commit": "3140e7f",
   "timestamp": "2026-12-19T21:00:00.000Z"
 }
 ```
@@ -145,8 +146,8 @@ Returns messages in **chronological (oldest-first)** order. Response has `Cache-
 **Query params (all optional):**
 
 - `limit` — `1..100` (default `50`)
-- `after` (alias `afterId`) — return only messages with `id > after` in oldest-first order (ideal for 3–4s live polling)
-- `beforeId` (alias `before`) — return older messages with `id < beforeId` in oldest-first order
+- `after` (alias `afterId`) — non-negative integer (`>= 0`; empty string is treated as omitted). Returns messages with `id > after` in oldest-first order (ideal for 3–4s live polling). If the response contains `limit` items, immediately poll again using the last item's `id`.
+- `beforeId` (alias `before`) — positive integer (`>= 1`). Returns older messages with `id < beforeId` in oldest-first order. If both `after` and `beforeId` are supplied, returns messages with `after < id < beforeId` in oldest-first order.
 
 **Response (`200 OK`):**
 

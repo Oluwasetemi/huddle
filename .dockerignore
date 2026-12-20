@@ -7,8 +7,11 @@ dist
 .DS_Store
 *.log
 *.db
+**/*.db
 *.db-shm
+**/*.db-shm
 *.db-wal
+**/*.db-wal
 apps/api/.env
 apps/api/.env.test
 apps/api/.env.production

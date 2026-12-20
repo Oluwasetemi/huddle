@@ -3,6 +3,7 @@ import * as HttpStatusCodes from "stoker/http-status-codes";
 import { jsonContent } from "stoker/openapi/helpers";
 
 import { checkDatabaseHealth } from "@/db/bootstrap";
+import env from "@/env";
 import { createRouter } from "@/lib/create-app";
 
 const indexResponseSchema = z.object({
@@ -17,6 +18,7 @@ const indexResponseSchema = z.object({
 const healthResponseSchema = z.object({
   status: z.enum(["ok", "degraded"]),
   database: z.enum(["ok", "error"]),
+  commit: z.string(),
   timestamp: z.string(),
 });
 
@@ -64,6 +66,7 @@ const router = createRouter()
         {
           status: dbOk ? ("ok" as const) : ("degraded" as const),
           database: dbOk ? ("ok" as const) : ("error" as const),
+          commit: env.APP_COMMIT_SHA ?? "dev",
           timestamp: new Date().toISOString(),
         },
         dbOk ? HttpStatusCodes.OK : HttpStatusCodes.SERVICE_UNAVAILABLE,
