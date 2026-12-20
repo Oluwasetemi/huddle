@@ -1,3 +1,4 @@
+/* eslint-disable node/no-process-env */
 module.exports = {
   apps: [
     {
@@ -14,6 +15,8 @@ module.exports = {
         NODE_ENV: "production",
         HOST: "127.0.0.1",
         PORT: 4455,
+        // PM2 drops shell variables on reload unless they are declared here.
+        APP_COMMIT_SHA: process.env.APP_COMMIT_SHA,
       },
     },
   ],
