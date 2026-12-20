@@ -14,4 +14,8 @@ const db = drizzle(client, {
   schema,
 });
 
+export function closeDatabase(): void {
+  client.close();
+}
+
 export default db;

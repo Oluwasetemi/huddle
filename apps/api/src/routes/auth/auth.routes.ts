@@ -20,6 +20,8 @@ export const register = createRoute({
   path: "/auth/register",
   method: "post",
   tags,
+  summary: "Register a new account",
+  description: "Creates a new user, auto-joins them to #general, and returns a Bearer JWT for immediate sign-in.",
   request: {
     body: jsonContentRequired(registerInputSchema, "Register a new user"),
   },
@@ -37,6 +39,8 @@ export const login = createRoute({
   path: "/auth/login",
   method: "post",
   tags,
+  summary: "Sign in with email and password",
+  description: "Authenticates an existing user and returns a Bearer JWT.",
   request: {
     body: jsonContentRequired(loginInputSchema, "Log in"),
   },
@@ -54,6 +58,8 @@ export const me = createRoute({
   path: "/auth/me",
   method: "get",
   tags,
+  summary: "Get the currently authenticated user",
+  description: "Hydrates the current session from the Authorization: Bearer <token> header.",
   security: [{ Bearer: [] }],
   responses: {
     [HttpStatusCodes.OK]: jsonContent(selectUserSchema, "Current user"),
