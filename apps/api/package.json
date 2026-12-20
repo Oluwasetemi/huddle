@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
-    "test": "rm -f test.db && cross-env NODE_ENV=test vitest run",
+    "test": "rm -f test.db test.db-shm test.db-wal && cross-env NODE_ENV=test vitest run",
     "test:watch": "cross-env NODE_ENV=test vitest",
     "build": "tsc && tsc-alias",
     "db:push": "drizzle-kit push",
