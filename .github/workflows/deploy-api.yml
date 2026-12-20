@@ -109,7 +109,7 @@ jobs:
             SHORT_SHA="${TARGET_SHA:0:7}"
 
             cd "$APP_DIR"
-            PREV_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+            PREV_SHA="$(git rev-parse --verify --quiet HEAD || true)"
 
             # 1. Back up SQLite database before touching code or process
             if [ -f "$DB_FILE" ]; then
@@ -126,14 +126,15 @@ jobs:
             deploy_sha() {
               local sha="$1"
               local short="${sha:0:7}"
-              cd "$APP_DIR"
-              git fetch --depth=1 origin "$sha"
-              git reset --hard "$sha"
-              rm -rf apps/api/dist
-              pnpm install --filter @huddle/api... --frozen-lockfile
-              pnpm --filter @huddle/api build
-              cd "$APP_DIR/apps/api"
-              APP_COMMIT_SHA="$short" pm2 startOrReload ecosystem.config.cjs --update-env
+              # Chained because bash ignores set -e inside an if condition.
+              cd "$APP_DIR" &&
+              git fetch --depth=1 origin "$sha" &&
+              git reset --hard "$sha" &&
+              rm -rf apps/api/dist &&
+              pnpm install --filter @huddle/api... --frozen-lockfile &&
+              pnpm --filter @huddle/api build &&
+              cd "$APP_DIR/apps/api" &&
+              APP_COMMIT_SHA="$short" pm2 startOrReload ecosystem.config.cjs --update-env &&
               pm2 save
             }
 
