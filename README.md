@@ -13,6 +13,7 @@ huddle/
     api/            ← Hono + Zod OpenAPI backend (sqlite via libsql + drizzle)
     web/            ← React web app
     desktop/        ← Rust GPUI desktop app (outside pnpm)
+    mobile/         ← NSH (Longbridge) Android + iOS app (outside pnpm)
   packages/
     contracts/      ← shared zod schemas for web + api — deep module
 ```
