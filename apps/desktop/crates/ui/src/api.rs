@@ -81,7 +81,7 @@ pub fn register_and_load(
     load_workspace(api_base, token)
 }
 
-fn load_workspace(api_base: String, token: String) -> Result<LoadedWorkspace, String> {
+pub fn load_workspace(api_base: String, token: String) -> Result<LoadedWorkspace, String> {
     let channels = list_channels(&api_base, &token)?;
     let first_channel_id = channels.first().map(|channel| channel.id).unwrap_or(1);
     let messages = list_messages(&api_base, &token, first_channel_id)?;
@@ -230,6 +230,51 @@ impl ChannelSocket {
             }
         }
     }
+
+    /// Answers the API's keepalive `{"type":"ping"}`; it closes sockets that miss two.
+    pub fn send_pong(&mut self) -> Result<(), String> {
+        self.send_text(r#"{"type":"pong"}"#)
+    }
+
+    fn send_text(&mut self, text: &str) -> Result<(), String> {
+        let frame = encode_client_text_frame(text.as_bytes(), mask_key());
+        self.stream
+            .write_all(&frame)
+            .map_err(|error| format!("websocket write failed: {error}"))
+    }
+}
+
+/// Builds one final text frame. Client frames must be masked (RFC 6455 §5.3).
+fn encode_client_text_frame(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x81);
+    match payload.len() {
+        length @ 0..=125 => frame.push(0x80 | length as u8),
+        length @ 126..=0xffff => {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(length as u16).to_be_bytes());
+        }
+        length => {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(length as u64).to_be_bytes());
+        }
+    }
+    frame.extend_from_slice(&mask);
+    frame.extend(
+        payload
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| byte ^ mask[index % 4]),
+    );
+    frame
+}
+
+fn mask_key() -> [u8; 4] {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0x5a5a_5a5a);
+    nanos.to_le_bytes()
 }
 
 pub fn connect_channel_socket(api_base: &str, channel_id: usize) -> Result<ChannelSocket, String> {
@@ -414,5 +459,34 @@ impl Endpoint {
             host,
             port,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_client_text_frame;
+
+    #[test]
+    fn pong_frame_is_a_masked_final_text_frame() {
+        let mask = [1, 2, 3, 4];
+        let frame = encode_client_text_frame(br#"{"type":"pong"}"#, mask);
+
+        assert_eq!(frame[0], 0x81, "FIN + text opcode");
+        assert_eq!(frame[1], 0x80 | 15, "masked, 15-byte payload");
+        assert_eq!(&frame[2..6], &mask);
+        let unmasked: Vec<u8> = frame[6..]
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| byte ^ mask[index % 4])
+            .collect();
+        assert_eq!(unmasked, br#"{"type":"pong"}"#);
+    }
+
+    #[test]
+    fn long_payload_uses_the_16_bit_length() {
+        let frame = encode_client_text_frame(&[b'a'; 300], [0; 4]);
+        assert_eq!(frame[1], 0x80 | 126);
+        assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 300);
+        assert_eq!(frame.len(), 4 + 4 + 300);
     }
 }

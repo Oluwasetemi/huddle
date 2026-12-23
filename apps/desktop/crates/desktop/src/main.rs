@@ -54,7 +54,9 @@ fn open_main_window(cx: &mut App) {
         cx,
         |window, cx| {
             window.set_background_appearance(WindowBackgroundAppearance::Blurred);
-            cx.new(|cx| RootView::new(window, cx))
+            let root = cx.new(|cx| RootView::new(window, cx));
+            root.update(cx, |root, cx| root.restore_saved_session(cx));
+            root
         },
     )
     .expect("failed to open Huddle window");

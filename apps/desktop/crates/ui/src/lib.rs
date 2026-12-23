@@ -1,4 +1,5 @@
 mod api;
+mod session;
 
 use api::{ApiMessage, LoadedWorkspace, WebSocketEvent};
 use gpui_kit::component::{
@@ -45,6 +46,21 @@ struct SocketMessageFrame {
     kind: String,
     channel_id: Option<usize>,
     message: Option<ApiMessage>,
+}
+
+type WorkspaceResult = Result<(LoadedWorkspace, Option<String>), String>;
+
+const SOCKET_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn is_keepalive_ping(text: &str) -> bool {
+    serde_json::from_str::<SocketMessageFrame>(text).is_ok_and(|frame| frame.kind == "ping")
+}
+
+enum SessionRestore {
+    Missing,
+    Loaded(LoadedWorkspace),
+    Expired,
+    Failed(String),
 }
 
 pub struct RootView {
@@ -118,6 +134,68 @@ impl RootView {
         }
     }
 
+    pub fn restore_saved_session(&mut self, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.status = "Restoring your saved session…".to_string();
+        cx.notify();
+
+        cx.spawn(move |this: WeakEntity<RootView>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let result = cx
+                    .background_spawn(async move {
+                        match session::load() {
+                            Ok(Some(saved)) => {
+                                match api::load_workspace(saved.api_base, saved.token) {
+                                    Ok(workspace) => SessionRestore::Loaded(workspace),
+                                    Err(error) if error.starts_with("API returned 401:") => {
+                                        let _ = session::clear();
+                                        SessionRestore::Expired
+                                    }
+                                    Err(error) => SessionRestore::Failed(error),
+                                }
+                            }
+                            Ok(None) => SessionRestore::Missing,
+                            Err(error) => {
+                                let _ = session::clear();
+                                SessionRestore::Failed(error)
+                            }
+                        }
+                    })
+                    .await;
+
+                this.update(&mut cx, |this, cx| {
+                    match result {
+                        SessionRestore::Missing => {
+                            this.loading = false;
+                            this.status = format!(
+                                "Sign in with your Huddle API account at {}.",
+                                api::default_api_base()
+                            );
+                        }
+                        SessionRestore::Loaded(workspace) => {
+                            this.apply_workspace_result(Ok((workspace, None)), cx);
+                            this.start_channel_socket(cx);
+                        }
+                        SessionRestore::Expired => {
+                            this.loading = false;
+                            this.status = "Your saved session expired. Sign in again.".to_string();
+                        }
+                        SessionRestore::Failed(error) => {
+                            this.loading = false;
+                            this.status = format!(
+                                "Could not restore your saved session: {error}. Sign in to reconnect."
+                            );
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     fn submit_auth(&mut self, cx: &mut Context<Self>) {
         let name = self.name_input.read(cx).value().trim().to_string();
         let email = self.email_input.read(cx).value().trim().to_string();
@@ -148,10 +226,15 @@ impl RootView {
             async move {
                 let result = cx
                     .background_spawn(async move {
-                        match auth_mode {
+                        let result = match auth_mode {
                             AuthMode::Login => api::login_and_load(email, password),
                             AuthMode::Register => api::register_and_load(name, email, password),
-                        }
+                        };
+                        result.map(|workspace| {
+                            let persistence_warning =
+                                session::save(&workspace.api_base, &workspace.token).err();
+                            (workspace, persistence_warning)
+                        })
                     })
                     .await;
                 this.update(&mut cx, |this, cx| {
@@ -229,7 +312,13 @@ impl RootView {
                 loop {
                     let read_result = cx
                         .background_spawn(async move {
-                            let event = socket.read_event();
+                            let mut event = socket.read_event();
+                            if matches!(&event, Ok(WebSocketEvent::Text(text)) if is_keepalive_ping(text))
+                            {
+                                if let Err(error) = socket.send_pong() {
+                                    event = Err(error);
+                                }
+                            }
                             (socket, event)
                         })
                         .await;
@@ -253,6 +342,16 @@ impl RootView {
                         break;
                     }
                 }
+
+                // The server dropped us (API restart, network blip). Unless the user moved to
+                // another channel, reload this one: that fetches what was missed and reopens the socket.
+                cx.background_executor().timer(SOCKET_RETRY_DELAY).await;
+                this.update(&mut cx, |this, cx| {
+                    if this.socket_generation == generation && this.signed_in {
+                        this.load_selected_channel(cx);
+                    }
+                })
+                .ok();
             }
         })
         .detach();
@@ -444,15 +543,11 @@ impl RootView {
         });
     }
 
-    fn apply_workspace_result(
-        &mut self,
-        result: Result<LoadedWorkspace, String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_workspace_result(&mut self, result: WorkspaceResult, cx: &mut Context<Self>) {
         self.loading = false;
 
         match result {
-            Ok(workspace) => {
+            Ok((workspace, persistence_warning)) => {
                 self.signed_in = true;
                 self.api_base = workspace.api_base;
                 self.token = Some(workspace.token);
@@ -478,12 +573,18 @@ impl RootView {
                     .collect();
                 self.replace_messages(messages, cx);
                 self.selected_channel = 0;
-                self.status = format!(
-                    "Connected to {} · {} channels · {} messages",
-                    self.api_base,
-                    self.channels.len(),
-                    self.messages.len()
-                );
+                self.status = match persistence_warning {
+                    Some(error) => format!(
+                        "Connected to {} · Session will not be remembered: {error}",
+                        self.api_base
+                    ),
+                    None => format!(
+                        "Connected to {} · {} channels · {} messages",
+                        self.api_base,
+                        self.channels.len(),
+                        self.messages.len()
+                    ),
+                };
             }
             Err(error) => {
                 self.status = match self.auth_mode {
@@ -706,12 +807,23 @@ impl RootView {
                             .small()
                             .label("Log out")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.signed_in = false;
-                                this.token = None;
-                                this.socket_generation = this.socket_generation.wrapping_add(1);
-                                this.socket_connected = false;
-                                this.status =
-                                    "Signed out. Enter your credentials to reconnect.".to_string();
+                                match session::clear() {
+                                    Ok(()) => {
+                                        this.signed_in = false;
+                                        this.token = None;
+                                        this.socket_generation =
+                                            this.socket_generation.wrapping_add(1);
+                                        this.socket_connected = false;
+                                        this.status =
+                                            "Signed out. Enter your credentials to reconnect."
+                                                .to_string();
+                                    }
+                                    Err(error) => {
+                                        this.status = format!(
+                                            "Could not sign out because the saved session could not be removed: {error}"
+                                        );
+                                    }
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -1043,12 +1155,19 @@ fn api_message_to_message(message: ApiMessage) -> Message {
     }
 }
 
+/// The API sends UTC timestamps (`2026-12-20T09:35:27.000Z`); show them in the user's own time zone.
 fn display_time(value: &str) -> String {
-    value
-        .split('T')
-        .nth(1)
-        .and_then(|time| time.get(0..5))
-        .map_or_else(|| value.to_string(), ToString::to_string)
+    display_time_in(value, &chrono::Local)
+}
+
+fn display_time_in<Tz: chrono::TimeZone>(value: &str, zone: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    chrono::DateTime::parse_from_rfc3339(value).map_or_else(
+        |_| value.to_string(),
+        |instant| instant.with_timezone(zone).format("%H:%M").to_string(),
+    )
 }
 
 fn app_bg() -> Hsla {
@@ -1077,4 +1196,25 @@ fn accent() -> Hsla {
 
 fn accent_strong() -> Hsla {
     rgba(0x9f3f18ff).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_time_in;
+    use chrono::FixedOffset;
+
+    #[test]
+    fn message_time_is_shown_in_the_local_zone() {
+        let new_york = FixedOffset::west_opt(5 * 3600).expect("valid offset");
+        assert_eq!(
+            display_time_in("2026-12-23T00:14:05.000Z", &new_york),
+            "19:14"
+        );
+    }
+
+    #[test]
+    fn unreadable_time_is_shown_as_sent() {
+        let utc = FixedOffset::east_opt(0).expect("valid offset");
+        assert_eq!(display_time_in("not a time", &utc), "not a time");
+    }
 }
