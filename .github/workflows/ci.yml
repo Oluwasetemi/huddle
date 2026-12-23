@@ -1,0 +1,126 @@
+name: CI
+
+# Checks the clients: web, desktop and mobile. The API and contracts are checked in deploy-api.yml.
+on:
+  push:
+    branches: [main]
+    paths: &client-paths
+      - "apps/web/**"
+      - "apps/desktop/**"
+      - "apps/mobile/**"
+      - "packages/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    branches: [main]
+    paths: *client-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: Web
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm --filter web lint
+
+      # Runs `tsc -b` before `vite build`, so this is the typecheck too.
+      - name: Typecheck and build
+        run: pnpm --filter web build
+
+  desktop:
+    name: Desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake clang pkg-config \
+            libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxkbcommon-x11-dev libssl-dev libzstd-dev libasound2-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+          components: rustfmt
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: apps/desktop
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Check
+        run: cargo check -p huddle-ui -p huddle-desktop --locked
+
+      - name: Test
+        run: cargo test -p huddle-ui --locked
+
+  mobile:
+    name: Mobile
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NSH_VERSION: 0.10.1
+      NSH_LINUX_X86_64_SHA256: 2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The same release the longbridge/tap Homebrew formula installs.
+      - name: Install nsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o nsh.tar.gz \
+            "https://github.com/longbridge/nsh/releases/download/v${NSH_VERSION}/nsh-linux-x86_64.tar.gz"
+          echo "${NSH_LINUX_X86_64_SHA256}  nsh.tar.gz" | sha256sum -c -
+          # The archive unpacks to nsh/bin/nsh, with its runtimes beside it in nsh/runtime.
+          tar -xzf nsh.tar.gz
+          echo "${RUNNER_TEMP}/nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Typecheck
+        run: nsh check
+
+      - name: Test
+        run: nsh test
