@@ -115,8 +115,8 @@ jobs:
           curl -fsSL -o nsh.tar.gz \
             "https://github.com/longbridge/nsh/releases/download/v${NSH_VERSION}/nsh-linux-x86_64.tar.gz"
           echo "${NSH_LINUX_X86_64_SHA256}  nsh.tar.gz" | sha256sum -c -
-          mkdir nsh
-          tar -xzf nsh.tar.gz -C nsh
+          # The archive unpacks to nsh/bin/nsh, with its runtimes beside it in nsh/runtime.
+          tar -xzf nsh.tar.gz
           echo "${RUNNER_TEMP}/nsh/bin" >> "$GITHUB_PATH"
 
       - name: Typecheck
