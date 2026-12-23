@@ -1,0 +1,35 @@
+# Runs the whole Huddle stack in one terminal: `pnpm dev:all` (or `mprocs`) from the repo root.
+# Keys: arrows pick a process, `s` start, `x` stop, `r` restart, `q` quit (stops everything).
+# The API must stay on 4444: web proxies to it, and desktop and mobile default to http://127.0.0.1:4444.
+procs:
+  api:
+    shell: pnpm dev:api
+    stop: SIGINT
+
+  web:
+    shell: pnpm dev:web
+    stop: SIGINT
+
+  desktop:
+    shell: pnpm dev:desktop
+    stop: SIGINT
+
+  android-emulator:
+    # Set HUDDLE_AVD to use another virtual device (`emulator -list-avds` lists them).
+    shell: '"${ANDROID_HOME:-$HOME/Library/Android/sdk}/emulator/emulator" -avd "${HUDDLE_AVD:-Pixel_9_API_36}" -no-audio -no-boot-anim'
+    stop: SIGINT
+
+  android:
+    # Waits for the emulator to finish booting, then lets it reach the API at its own 127.0.0.1:4444.
+    shell: >-
+      adb wait-for-device &&
+      until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do sleep 2; done &&
+      adb reverse tcp:4444 tcp:4444 &&
+      cd apps/mobile && nsh run --target android
+    stop: SIGINT
+
+  ios:
+    # Uses the booted iPhone simulator, else boots the newest one. The simulator shares the Mac's
+    # 127.0.0.1, so it needs no port forwarding. Its screen shows in Xcode's DeviceHub window.
+    shell: cd apps/mobile && nsh run --target ios --port 8791
+    stop: SIGINT
