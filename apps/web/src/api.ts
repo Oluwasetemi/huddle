@@ -40,6 +40,15 @@ export type RegisterInput = LoginInput & {
   name: string;
 };
 
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function request<T>(path: string, options: RequestInit & { token?: string } = {}): Promise<T> {
   const { token, headers, ...init } = options;
   const response = await fetch(`${API_BASE_URL}${path}`, {
@@ -54,7 +63,7 @@ async function request<T>(path: string, options: RequestInit & { token?: string 
   if (!response.ok) {
     const payload = await response.json().catch(() => ({ message: response.statusText }));
     const message = typeof payload.message === "string" ? payload.message : "Request failed";
-    throw new Error(message);
+    throw new ApiError(message, response.status);
   }
 
   return response.json() as Promise<T>;

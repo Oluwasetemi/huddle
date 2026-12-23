@@ -2,10 +2,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useHead } from "@unhead/react";
 import { useForesight } from "@foresightjs/react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
+  ApiError,
   channelSocketUrl,
   getMe,
   listChannels,
@@ -21,6 +21,7 @@ type SocketStatus = "idle" | "live" | "offline";
 
 const sessionStorageKey = "huddle.session";
 const emptyChannels: Channel[] = [];
+const SOCKET_RETRY_MS = 3000;
 
 function readStoredSession(): AuthSession | null {
   const raw = window.localStorage.getItem(sessionStorageKey);
@@ -67,6 +68,7 @@ function App() {
   const [selectedChannelId, setSelectedChannelId] = useState<number | null>(null);
   const [messageText, setMessageText] = useState("");
   const [socketStatus, setSocketStatus] = useState<SocketStatus>("idle");
+  const [signOutNotice, setSignOutNotice] = useState<string | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
 
   useHead({
@@ -81,15 +83,24 @@ function App() {
 
   const token = session?.token;
 
+  // A stored token outlives its 7-day expiry; when the API rejects it, sign out instead of showing an empty room.
+  function signOutIfRejected(error: unknown): never {
+    if (error instanceof ApiError && error.status === 401) {
+      handleSignOut();
+      setSignOutNotice("Your session ended. Sign in again.");
+    }
+    throw error;
+  }
+
   const meQuery = useQuery({
     queryKey: ["me", token],
-    queryFn: () => getMe(token!),
+    queryFn: () => getMe(token!).catch(signOutIfRejected),
     enabled: Boolean(token),
   });
 
   const channelsQuery = useQuery({
     queryKey: ["channels", token],
-    queryFn: () => listChannels(token!),
+    queryFn: () => listChannels(token!).catch(signOutIfRejected),
     enabled: Boolean(token),
   });
 
@@ -103,7 +114,7 @@ function App() {
 
   const messagesQuery = useQuery({
     queryKey: ["messages", token, activeChannelId],
-    queryFn: () => listMessages(token!, activeChannelId!),
+    queryFn: () => listMessages(token!, activeChannelId!).catch(signOutIfRejected),
     enabled: Boolean(token && activeChannelId),
   });
   const messages = messagesQuery.data ?? [];
@@ -123,6 +134,7 @@ function App() {
     },
     onSuccess: (nextSession) => {
       window.localStorage.setItem(sessionStorageKey, JSON.stringify(nextSession));
+      setSignOutNotice(null);
       setSession(nextSession);
       void queryClient.invalidateQueries();
     },
@@ -156,37 +168,64 @@ function App() {
     if (!activeChannelId || !token)
       return;
 
-    const socket = new WebSocket(channelSocketUrl(activeChannelId));
+    const messagesKey = ["messages", token, activeChannelId];
+    let socket: WebSocket;
+    let retryTimer: number | undefined;
+    let disposed = false;
 
-    socket.addEventListener("open", () => setSocketStatus("live"));
-    socket.addEventListener("close", () => setSocketStatus("offline"));
-    socket.addEventListener("error", () => setSocketStatus("offline"));
-    socket.addEventListener("message", (event) => {
-      try {
-        const data = JSON.parse(event.data) as { type?: string; message?: Message };
-        if (data.type !== "message.created" || !data.message)
+    function connect() {
+      socket = new WebSocket(channelSocketUrl(activeChannelId!));
+
+      socket.addEventListener("open", () => setSocketStatus("live"));
+      socket.addEventListener("error", () => setSocketStatus("offline"));
+      // The API drops sockets on restart or a missed pong; reconnect and refetch what was missed meanwhile.
+      socket.addEventListener("close", () => {
+        setSocketStatus("offline");
+        if (disposed)
           return;
+        retryTimer = window.setTimeout(() => {
+          void queryClient.invalidateQueries({ queryKey: messagesKey });
+          connect();
+        }, SOCKET_RETRY_MS);
+      });
+      socket.addEventListener("message", (event) => {
+        try {
+          const data = JSON.parse(event.data) as { type?: string; message?: Message };
+          // The API closes a socket that leaves two 30-second pings unanswered.
+          if (data.type === "ping") {
+            socket.send(JSON.stringify({ type: "pong" }));
+            return;
+          }
+          if (data.type !== "message.created" || !data.message)
+            return;
 
-        queryClient.setQueryData<Message[]>(["messages", token, activeChannelId], (current = []) => {
-          if (current.some(message => message.id === data.message!.id))
-            return current;
-          return [...current, data.message!];
-        });
-      }
-      catch {
-        // Ignore non-JSON websocket control frames.
-      }
-    });
+          queryClient.setQueryData<Message[]>(messagesKey, (current = []) => {
+            if (current.some(message => message.id === data.message!.id))
+              return current;
+            return [...current, data.message!];
+          });
+        }
+        catch {
+          // Ignore non-JSON websocket control frames.
+        }
+      });
+    }
 
-    return () => socket.close();
+    connect();
+
+    return () => {
+      disposed = true;
+      window.clearTimeout(retryTimer);
+      socket.close();
+    };
   }, [activeChannelId, queryClient, token]);
 
-  function handleAuthSubmit(event: FormEvent<HTMLFormElement>) {
+  function handleAuthSubmit(event: React.SubmitEvent) {
     event.preventDefault();
-    authMutation.mutate(new FormData(event.currentTarget));
+    authMutation.mutate(new FormData(event.currentTarget as HTMLFormElement));
   }
 
-  function handleSendMessage(event: FormEvent<HTMLFormElement>) {
+  function handleSendMessage(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!messageText.trim() || !activeChannelId)
       return;
@@ -210,6 +249,8 @@ function App() {
           <p className="lede">
             Sign in to test authenticated channels, message history, and the live WebSocket message base.
           </p>
+
+          {signOutNotice ? <p className="form-error" role="status">{signOutNotice}</p> : null}
 
           <div className="auth-switch" aria-label="Authentication mode">
             <button type="button" className={authMode === "login" ? "active" : ""} onClick={() => setAuthMode("login")}>Log in</button>
